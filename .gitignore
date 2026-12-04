@@ -1,0 +1,12 @@
+# XcodeGen output — regenerate with `xcodegen generate`
+NinebotDebug.xcodeproj/
+
+# Build artefacts
+build/
+DerivedData/
+*.ipa
+*.dSYM/
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
