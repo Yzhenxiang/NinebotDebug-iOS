@@ -49,7 +49,23 @@ xcodegen generate
 
 - 签名 **7 天** 后失效，过期后需要重新 Run 一次；
 - 首次运行若提示“不受信任的开发者”，到 **设置 > 通用 > VPN与设备管理** 里信任对应证书；
-- 免费账号无法使用 Push、App Groups、Background Modes 等 capability——**本 app 一个 capability 都不需要**，唯一需要的权限是首次启动时系统弹出的蓝牙授权弹窗。
+- 免费账号无法使用 Push、App Groups 等 capability；本 app 只声明了 `bluetooth-central` 后台模式（写入过程中切到后台不中断），不需要其他 capability。
+- 首次启动时系统会弹蓝牙授权，拒绝后只能在 **设置 > 九号调试** 里重新打开。
+
+## 扫不到 / 连不上车辆时
+
+打开界面底部的「运行记录」，以 `[SCAN]` 开头的行会给出判定依据：
+
+| 记录 | 含义 |
+| --- | --- |
+| `scan start state=poweredOn` | 蓝牙已就绪，扫描已经开始 |
+| `scan done raw=0` | 射频没收到任何广播：距离、车辆是否通电、蓝牙是否开着 |
+| `scan done raw=N named=0` | 收到了广播但没有车型名称。Encryption2 的初始密钥由广播名派生，这类设备无法连接 |
+| `names=…` | 实际收到的名字。车型表按 SN 前四位匹配，查不到就会被拒 |
+| `strict filter empty, relaxed matched N` | Android 原版规则要求 15 字符名，真实车辆是 14 字符；已自动放宽 |
+| `central state=…` | CoreBluetooth 状态，`unauthorized` 表示权限被拒 |
+
+`raw=0` 时问题在射频侧；`raw>0` 时把 `names=` 与 `rejected=` 两行发出来就能判断是不是车型表缺条目。
 
 ## 必须使用真机测试
 

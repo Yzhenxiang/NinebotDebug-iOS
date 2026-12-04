@@ -63,6 +63,24 @@ struct ScanHit {
         if VehicleModelCatalog.isKnownSerial(name) { return true }
         return name.range(of: "^0W[A-Z0-9]{12}$", options: .regularExpression) != nil
     }
+
+    /// Looser variant used only when the strict rule rejects every hit.
+    ///
+    /// Android's `isKnownSerial` demands exactly 15 characters while the serial
+    /// read during the handshake is 14, so a vehicle only survives the strict
+    /// filter via the 14-character `0W…` fallback. iOS adds a second trap:
+    /// CoreBluetooth frequently omits `CBAdvertisementDataLocalNameKey`, which
+    /// turns every row into `(unnamed)`. Accepting "known 4-char code + 12…16
+    /// alphanumerics" keeps real vehicles reachable instead of silently
+    /// presenting an empty list.
+    var isLikelyVehicle: Bool {
+        guard let name = advertisedName, !name.isEmpty else { return false }
+        if name.hasPrefix("NBNavi") { return false }
+        let normalized = VehicleModelCatalog.normalize(name)
+        guard (12...16).contains(normalized.count) else { return false }
+        guard normalized.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return false }
+        return VehicleModelCatalog.match(normalized) != nil
+    }
 }
 
 /// Wraps `CBCentralManager` scanning with the original's fixed 8-second window
@@ -73,13 +91,32 @@ final class BluetoothScanner: NSObject {
         case bluetoothOff
         case unauthorized
         case unsupported
+        case alreadyScanning
+        case notReady
 
         var errorDescription: String? {
             switch self {
             case .bluetoothOff: return "请先开启系统蓝牙。"
             case .unauthorized: return "蓝牙权限被系统拒绝，请在设置中允许本应用使用蓝牙。"
             case .unsupported: return "此设备没有可用的蓝牙硬件。"
+            case .alreadyScanning: return "扫描正在进行，请等待本次扫描结束。"
+            case .notReady: return "蓝牙尚未就绪，请稍后重试。"
             }
+        }
+    }
+
+    /// Exposed so the caller can report why a scan could not start.
+    var state: CBManagerState { central?.state ?? .unknown }
+
+    static func describe(_ state: CBManagerState) -> String {
+        switch state {
+        case .poweredOn: return "poweredOn"
+        case .poweredOff: return "poweredOff"
+        case .unauthorized: return "unauthorized"
+        case .unsupported: return "unsupported"
+        case .resetting: return "resetting"
+        case .unknown: return "unknown"
+        @unknown default: return "unknown(\(state.rawValue))"
         }
     }
 
@@ -90,6 +127,10 @@ final class BluetoothScanner: NSObject {
     var onFailure: ((Failure) -> Void)?
     var onStateChange: ((CBManagerState) -> Void)?
     var onDiscover: ((ScanHit) -> Void)?
+    /// Raw diagnostics: how many advertisements CoreBluetooth actually handed
+    /// over, before the vehicle-name filter runs. Without this the screen looks
+    /// identical whether the radio saw nothing or saw plenty and rejected them.
+    var onLog: ((String) -> Void)?
 
     private(set) var isScanning = false
     private var unfiltered = false
@@ -97,18 +138,27 @@ final class BluetoothScanner: NSObject {
     private var hits: [UUID: ScanHit] = [:]
     private var finishWorkItem: DispatchWorkItem?
     private var pendingStart: (() -> Void)?
+    private var rawCount = 0
 
     func start(unfiltered: Bool) throws {
         guard !isScanning else {
-            throw Failure.bluetoothOff
+            throw Failure.alreadyScanning
         }
         self.unfiltered = unfiltered
         hits.removeAll()
+        rawCount = 0
 
         if central == nil {
             pendingStart = { [weak self] in
-                try? self?.beginScan()
+                guard let self else { return }
+                do {
+                    try self.beginScan()
+                } catch {
+                    self.onFailure?(error as? Failure ?? .notReady)
+                }
             }
+            // Creating the manager is asynchronous; the state arrives in
+            // centralManagerDidUpdateState, which is where the scan starts.
             central = CBCentralManager(delegate: self, queue: .main)
             return
         }
@@ -139,6 +189,7 @@ final class BluetoothScanner: NSObject {
         }
 
         isScanning = true
+        onLog?("scan start state=\(BluetoothScanner.describe(central.state)) services=nil")
         central.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
@@ -157,15 +208,21 @@ final class BluetoothScanner: NSObject {
         central?.stopScan()
         finishWorkItem = nil
 
-        var collected = Array(hits.values)
-        if !unfiltered {
-            collected = collected.filter(\.isVehicleCandidate)
+        // Hand back everything the radio saw, sorted. The name filter belongs to
+        // the caller (Android filters in finishScan) so the UI can still report
+        // *what* was rejected instead of showing an identical empty screen.
+        let collected = Array(hits.values).sorted { $0.rssi > $1.rssi }
+        let named = collected.filter { ($0.advertisedName ?? "").isEmpty == false }
+        onLog?("scan done raw=\(rawCount) unique=\(collected.count) named=\(named.count) unfiltered=\(unfiltered)")
+        if !named.isEmpty {
+            let names = named.prefix(4).map { $0.advertisedName ?? "" }.joined(separator: ",")
+            onLog?("names=" + names)
         }
-        collected.sort { $0.rssi > $1.rssi }
         onFinish?(collected)
     }
 
     private func record(_ peripheral: CBPeripheral, data: [String: Any], rssi: Int) {
+        rawCount += 1
         let name = data[CBAdvertisementDataLocalNameKey] as? String
         let services = data[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         let overflow = data[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []

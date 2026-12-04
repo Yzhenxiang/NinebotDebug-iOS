@@ -154,12 +154,20 @@ final class VehicleHandshakeViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.shell
+        // A DIS write runs ~2.5 minutes and a TFT write ~140 seconds; without
+        // this the screen locks and the BLE link is suspended mid-transfer.
+        UIApplication.shared.isIdleTimerDisabled = true
         buildInterface()
         // Android initialises the log with "READY" and only then lets the
         // firmware selector append "FIRMWARE PROFILE: …".
         reportView.text = "READY"
         updateFirmwareSelector()
         refreshControls()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -774,12 +782,9 @@ final class VehicleHandshakeViewController: UIViewController {
         }
 
         if !connected {
-            if deviceNameView.text == "等待选择车辆" || true {
-                // Android rewrites the name only when it was a placeholder or
-                // the link dropped; the placeholder branch is the common one.
-                deviceNameView.text = "等待选择车辆"
-                deviceMetaView.text = "扫描后显示车辆信息"
-            }
+            // Android resets the identity block whenever the link is down.
+            deviceNameView.text = "等待选择车辆"
+            deviceMetaView.text = "扫描后显示车辆信息"
         } else if modelName == nil && deviceNameView.text == "等待选择车辆" {
             deviceNameView.text = "Ninebot 车辆"
         }
@@ -931,6 +936,25 @@ final class VehicleHandshakeViewController: UIViewController {
             self.activeScanUnfiltered = false
             self.refreshControls()
             self.status(failure.localizedDescription)
+            self.appendReport("[SCAN] failed: \(failure.localizedDescription)")
+        }
+        scanner.onLog = { [weak self] line in
+            self?.appendReport("[SCAN] \(line)")
+        }
+        scanner.onStateChange = { [weak self] state in
+            guard let self else { return }
+            self.appendReport("[SCAN] state=\(BluetoothScanner.describe(state))")
+            // A radio that flips off mid-scan never reaches finish(); end it
+            // now so the buttons come back and the reason is visible.
+            if self.scanning, state != .poweredOn, state != .unknown, state != .resetting {
+                self.scanning = false
+                self.activeScanUnfiltered = false
+                self.refreshControls()
+                let reason = state == .unauthorized
+                    ? "蓝牙权限被系统拒绝，请在设置中允许本应用使用蓝牙。"
+                    : "扫描时蓝牙已关闭，请重新开启蓝牙后重试。"
+                self.status(reason)
+            }
         }
 
         do {
@@ -961,8 +985,34 @@ final class VehicleHandshakeViewController: UIViewController {
         if !unfiltered {
             candidates = hits.filter(\.isVehicleCandidate)
             if candidates.isEmpty {
-                status("Only NBNavi/unknown BLE devices were found; no connection was sent.")
-                return
+                // The strict rule needs a 15-character advertised name, but the
+                // handshake serial is 14 and CoreBluetooth often drops the local
+                // name entirely. Fall back to the relaxed rule before giving up,
+                // and say which one produced the list.
+                let relaxed = hits.filter(\.isLikelyVehicle)
+                if !relaxed.isEmpty {
+                    candidates = relaxed
+                    appendReport("[SCAN] strict filter empty, relaxed matched \(relaxed.count)")
+                } else {
+                    // Show what was actually seen; otherwise "no vehicle" is
+                    // indistinguishable from "the radio returned nothing".
+                    let seen = hits
+                        .compactMap(\.advertisedName)
+                        .filter { !$0.isEmpty }
+                        .prefix(3)
+                        .joined(separator: ",")
+                    if seen.isEmpty {
+                        // No local name at all: Encryption2 derives its key from
+                        // the advertised name, so these rows are unusable even
+                        // though the radio heard something.
+                        status("扫描到 \(hits.count) 个未命名广播（车辆未广播车型名称，无法派生密钥）；请靠近仪表后重新扫描。")
+                        appendReport("[SCAN] unnamed=\(hits.count) rejected=")
+                    } else {
+                        status("扫描到 \(hits.count) 个广播，但没有匹配的车型名称：\(seen)")
+                        appendReport("[SCAN] rejected=" + seen)
+                    }
+                    return
+                }
             }
         }
         candidates.sort { $0.rssi > $1.rssi }
@@ -1531,7 +1581,19 @@ final class VehicleHandshakeViewController: UIViewController {
         )
         sheet.addAction(UIAlertAction(title: "我已知晓并继续", style: .default))
         sheet.addAction(UIAlertAction(title: "退出", style: .cancel) { _ in
-            UIApplication.shared.perform(#selector(NSXPCConnection.suspend))
+            // `NSXPCConnection.suspend` is a private selector (App Review
+            // rejection, and it no longer resolves on recent iOS). Closing the
+            // scene and terminating is the supported equivalent for a
+            // sideloaded debugging tool.
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .forEach { scene in
+                    UIApplication.shared.requestSceneSessionDestruction(
+                        scene.session,
+                        options: nil,
+                        errorHandler: nil
+                    )
+                }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
         })
         present(sheet, animated: true)
@@ -1694,13 +1756,23 @@ private final class OtaProgressBridge: OtaListener {
         onFinishedHandler = onFinished
     }
 
-    func onStage(_ message: String) { onStageHandler(message) }
-
-    func onProgress(percent: Int, packetIndex: Int, packetCount: Int) {
-        onProgressHandler(percent, packetIndex, packetCount)
+    /// The OTA runner invokes these from `DispatchQueue.global`, while every
+    /// handler touches UIKit (labels, progress view, text view scrolling). The
+    /// Android original wraps each call in `runOnUiThread`; hop here once so the
+    /// behaviour matches and no UI is mutated off the main thread.
+    func onStage(_ message: String) {
+        DispatchQueue.main.async { [onStageHandler] in onStageHandler(message) }
     }
 
-    func onFinished(error: Error?) { onFinishedHandler(error) }
+    func onProgress(percent: Int, packetIndex: Int, packetCount: Int) {
+        DispatchQueue.main.async { [onProgressHandler] in
+            onProgressHandler(percent, packetIndex, packetCount)
+        }
+    }
+
+    func onFinished(error: Error?) {
+        DispatchQueue.main.async { [onFinishedHandler] in onFinishedHandler(error) }
+    }
 }
 
 // MARK: - Gradient backdrop

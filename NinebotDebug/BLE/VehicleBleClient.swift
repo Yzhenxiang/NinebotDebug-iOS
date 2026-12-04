@@ -106,7 +106,17 @@ final class VehicleBleClient: NSObject {
     private var pending: PendingRequest?
     private var otaInProgress = false
 
-    private let writeGate = DispatchSemaphore(value: 0)
+    /// Signalled from `peripheralIsReady(toSendWriteWithoutResponse:)`.
+    private let writeReady = DispatchSemaphore(value: 0)
+    /// Set by `fail(_:)` so the pending `didDisconnectPeripheral` callback does
+    /// not overwrite the real reason (e.g. a CBError) with a generic one. Only
+    /// the first report reaches the listener.
+    private var pendingDisconnectReason: String?
+    /// The scan result's peripheral came from `BluetoothScanner`'s own
+    /// `CBCentralManager`. A `CBPeripheral` is only reliably connectable through
+    /// the manager that discovered it, so keep the identifier and resolve it on
+    /// our central once it reaches `.poweredOn`.
+    private var pendingPeripheralIdentifier: UUID?
     private var lastWriteError: Error?
 
     init(listener: Listener) {
@@ -160,26 +170,86 @@ final class VehicleBleClient: NSObject {
             target.delegate = self
         }
 
+        onQueue { self.pendingDisconnectReason = nil }
         listener.onLog("selected_device_name=\(resolvedName) address=\(VehicleBleClient.maskAddress(target.identifier.uuidString))")
         listener.onStatus("正在建立 GATT 连接…")
 
         onQueue {
+            self.pendingPeripheralIdentifier = target.identifier
             if self.central == nil {
-                let manager = CBCentralManager(delegate: self, queue: self.bleQueue)
-                self.central = manager
+                // The manager reports its state asynchronously through
+                // centralManagerDidUpdateState, which performs the connect.
+                self.central = CBCentralManager(delegate: self, queue: self.bleQueue)
             } else if self.central?.state == .poweredOn {
-                self.central?.connect(target, options: nil)
+                self.connectPendingPeripheral()
+            } else if self.central?.state == .unauthorized {
+                self.fail("蓝牙权限被系统拒绝，请在设置中允许本应用使用蓝牙。")
+            } else if self.central?.state == .unsupported {
+                self.fail("此设备没有可用的蓝牙硬件。")
+            } else {
+                // poweredOff / resetting / unknown: the state callback retries.
+                self.listener.onLog("等待蓝牙就绪（state=\(VehicleBleClient.describe(self.central?.state ?? .unknown))）")
             }
         }
     }
 
-    func disconnect() {
+    /// Resolves the remembered identifier on our own central and connects.
+    private func connectPendingPeripheral() {
+        guard let manager = central, manager.state == .poweredOn else { return }
+        guard let identifier = pendingPeripheralIdentifier else { return }
+        let resolved = manager.retrievePeripherals(withIdentifiers: [identifier]).first
+        guard let resolved else {
+            fail("找不到该车辆（蓝牙缓存已失效），请重新扫描")
+            return
+        }
         onQueue {
+            self.peripheral = resolved
+            resolved.delegate = self
+        }
+        manager.connect(resolved, options: nil)
+        startConnectWatchdog()
+    }
+
+    /// `CBCentralManager.connect` never times out; without this the UI can wait
+    /// on "正在连接" forever when the vehicle is out of range.
+    private func startConnectWatchdog() {
+        let expected = pendingPeripheralIdentifier
+        bleQueue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self else { return }
+            let stillPending = self.pendingPeripheralIdentifier == expected
+                && self.peripheral?.state != .connected
+            guard stillPending else { return }
+            self.fail("连接车辆超时，请确认车辆通电且在附近后重试")
+        }
+    }
+
+    static func describe(_ state: CBManagerState) -> String {
+        switch state {
+        case .poweredOn: return "poweredOn"
+        case .poweredOff: return "poweredOff"
+        case .unauthorized: return "unauthorized"
+        case .unsupported: return "unsupported"
+        case .resetting: return "resetting"
+        case .unknown: return "unknown"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
+
+    func disconnect() {
+        disconnect(reason: "已断开车辆连接")
+    }
+
+    private func disconnect(reason: String) {
+        let alreadyReported = onQueue { () -> Bool in
+            let reported = self.pendingDisconnectReason != nil
+            self.pendingDisconnectReason = reason
             self.authenticated = false
             self.completeExceptionally(VehicleBleError.message("Bluetooth disconnected"))
             self.closeGatt()
+            return reported
         }
-        listener.onDisconnected("已断开车辆连接")
+        guard !alreadyReported else { return }
+        listener.onDisconnected(reason)
     }
 
     private func closeGatt() {
@@ -188,6 +258,9 @@ final class VehicleBleClient: NSObject {
         }
         peripheral?.delegate = nil
         peripheral = nil
+        // Forget the target too, otherwise a later state change would reconnect
+        // to a vehicle the user explicitly disconnected from.
+        pendingPeripheralIdentifier = nil
         tx = nil
         rx = nil
         receiveBuffer = Data()
@@ -218,7 +291,14 @@ final class VehicleBleClient: NSObject {
         let request = try newPending(timeout: 6.0, isInitial: true) { frame in
             frame.count >= 37 && frame[3] == 0x04 && frame[5] == 0x5B
         }
-        try sendInitial(Data([0x5A, 0xA5, 0x00, 0x3E, 0x04, 0x5B, 0x00]))
+        do {
+            try sendInitial(Data([0x5A, 0xA5, 0x00, 0x3E, 0x04, 0x5B, 0x00]))
+        } catch {
+            // A failed write must not leave `pending` occupied, or every later
+            // request fails with "上一条 BLE 请求尚未完成".
+            completeExceptionally(error)
+            throw error
+        }
         let frame = try awaitRequest(request, label: "车辆身份读取")
 
         let hasSavedKey = frame[6] != 0
@@ -331,7 +411,12 @@ final class VehicleBleClient: NSObject {
             frame.count >= 7 && frame[3] == 0x04 && frame[5] == 0x5D
         }
         let frame = Data([0x5A, 0xA5, 0x0E, 0x3E, 0x04, 0x5D, 0x00]) + identity.serialBytes
-        _ = try sendEncryptedNoWait(frame, gattCallbackWaitMs: 1500)
+        do {
+            _ = try sendEncryptedNoWait(frame, gattCallbackWaitMs: 1500)
+        } catch {
+            completeExceptionally(error)
+            throw error
+        }
         let reply = try awaitRequest(request, label: "认证应答")
         guard reply[6] == 1 else {
             throw VehicleBleError.message("车辆拒绝认证")
@@ -359,7 +444,7 @@ final class VehicleBleClient: NSObject {
         defer { onQueue { self.otaInProgress = false } }
 
         _ = try sendEncryptedNoWait(
-            VehicleBleClient.buildBoardPlainFrame(
+            try VehicleBleClient.buildBoardPlainFrame(
                 boardId: VehicleBleClient.disBoardId,
                 command: VehicleBleClient.cmdWriteNr,
                 index: VehicleBleClient.disHandleRgb1Index,
@@ -369,7 +454,7 @@ final class VehicleBleClient: NSObject {
         )
         Thread.sleep(forTimeInterval: VehicleBleClient.handleRgbWriteIntervalMs)
         _ = try sendEncryptedNoWait(
-            VehicleBleClient.buildBoardPlainFrame(
+            try VehicleBleClient.buildBoardPlainFrame(
                 boardId: VehicleBleClient.disBoardId,
                 command: VehicleBleClient.cmdWriteNr,
                 index: VehicleBleClient.disHandleRgb2Index,
@@ -662,7 +747,7 @@ final class VehicleBleClient: NSObject {
         }
         do {
             try sendEncryptedRequest(
-                VehicleBleClient.buildBoardPlainFrame(boardId: boardId, command: command, index: index, data: data),
+                try VehicleBleClient.buildBoardPlainFrame(boardId: boardId, command: command, index: index, data: data),
                 request: request
             )
             return try awaitRequest(request, label: stage)
@@ -679,8 +764,19 @@ final class VehicleBleClient: NSObject {
         )
     }
 
-    static func buildBoardPlainFrame(boardId: UInt8, command: UInt8, index: UInt8, data: Data) -> Data {
-        precondition(data.count <= 255, "IAP 单包数据超过 255 字节")
+    /// The length byte is a single octet, so an oversized payload would silently
+    /// truncate the frame instead of failing. Callers all pass 128-byte IAP
+    /// chunks; this guards against a regression and beats `precondition`, which
+    /// also crashes Release builds.
+    static func buildBoardPlainFrame(
+        boardId: UInt8,
+        command: UInt8,
+        index: UInt8,
+        data: Data
+    ) throws -> Data {
+        guard data.count <= 255 else {
+            throw VehicleBleError.message("IAP 单包数据超过 255 字节")
+        }
         var frame = Data([
             0x5A, 0xA5, UInt8(data.count), protocol2BtId, boardId, command, index,
         ])
@@ -791,10 +887,6 @@ final class VehicleBleClient: NSObject {
         return request
     }
 
-    private func ensurePendingStillActive(_ request: PendingRequest) {
-        if pending === request { pending = nil }
-    }
-
     private func completeExceptionally(_ error: Error) {
         onQueue {
             self.pending?.resolve(.failure(error))
@@ -865,15 +957,20 @@ final class VehicleBleClient: NSObject {
         let noResponse = characteristic.properties.contains(.writeWithoutResponse)
 
         if noResponse {
-            // CoreBluetooth drops without-response writes when its queue is
-            // full, so wait briefly for the ready callback instead of spinning.
+            // CoreBluetooth silently discards a without-response write while its
+            // buffer is full, and there is no callback to say so. Wait for the
+            // ready signal (`peripheralIsReady) instead of writing blind.
             var waited = 0
-            while !target.canSendWriteWithoutResponse, waited < 20 {
-                Thread.sleep(forTimeInterval: 0.01)
+            while !target.canSendWriteWithoutResponse, waited < 200 {
+                // Wait on the caller's thread, never on bleQueue: the ready
+                // callback is delivered on bleQueue and would deadlock.
+                _ = self.writeReady.wait(timeout: .now() + 0.01)
                 waited += 1
-                onQueue { self.flushPendingWithoutResponse() }
             }
-            onQueue { target.writeValue(wire, for: characteristic, type: .withoutResponse) }
+            guard target.canSendWriteWithoutResponse else {
+                throw VehicleBleError.message("蓝牙发送队列已满，未能写入数据")
+            }
+            target.writeValue(wire, for: characteristic, type: .withoutResponse)
             return
         }
 
@@ -885,20 +982,20 @@ final class VehicleBleClient: NSObject {
         let deadline = Date().addingTimeInterval(gattCallbackWaitMs / 1000.0)
         while onQueue({ self.writeInProgress }) {
             if Date() >= deadline {
-                onQueue { self.writeInProgress = false }
+                // Do NOT treat this as success: nothing confirms the frame left
+                // the radio, and the caller would then wait for an ack that can
+                // never arrive, reporting a misleading "response timeout".
+                onQueue {
+                    self.writeInProgress = false
+                    self.lastWriteError = VehicleBleError.message("GATT 写回调超时")
+                }
                 break
             }
             Thread.sleep(forTimeInterval: 0.005)
-            onQueue { self.flushPendingWithoutResponse() }
         }
         if let error = onQueue({ self.lastWriteError }) {
             throw error
         }
-    }
-
-    /// Keeps the deferred without-response writes drained on the BLE queue.
-    private func flushPendingWithoutResponse() {
-        // Intentionally empty: CoreBluetooth owns the transmit queue.
     }
 
     // MARK: - Notification handling
@@ -978,7 +1075,7 @@ final class VehicleBleClient: NSObject {
 
     private func fail(_ message: String) {
         listener.onLog(message)
-        disconnect()
+        disconnect(reason: message)
     }
 
     // MARK: - Queue helpers
@@ -996,18 +1093,29 @@ final class VehicleBleClient: NSObject {
 
 extension VehicleBleClient: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard central.state == .poweredOn else {
-            if central.state == .unauthorized {
-                fail("蓝牙权限被系统拒绝，请在设置中允许本应用使用蓝牙。")
+        listener.onLog("central state=\(VehicleBleClient.describe(central.state))")
+        switch central.state {
+        case .poweredOn:
+            // A connection requested while the radio was still starting (or
+            // before the manager finished powering on) lands here.
+            if onQueue({ pendingPeripheralIdentifier }) != nil {
+                onQueue { self.connectPendingPeripheral() }
             }
-            return
-        }
-        if let target = onQueue({ peripheral }), target.state == .disconnected {
-            central.connect(target, options: nil)
+        case .unauthorized:
+            fail("蓝牙权限被系统拒绝，请在设置中允许本应用使用蓝牙。")
+        case .unsupported:
+            fail("此设备没有可用的蓝牙硬件。")
+        case .poweredOff:
+            if onQueue({ pendingPeripheralIdentifier }) != nil {
+                fail("蓝牙已关闭，请开启蓝牙后重新连接。")
+            }
+        default:
+            break
         }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        onQueue { self.pendingPeripheralIdentifier = nil }
         listener.onStatus("GATT 已连接，正在协商 MTU…")
         let mtu = peripheral.maximumWriteValueLength(for: .withoutResponse)
         listener.onLog("MTU=\(mtu)（CoreBluetooth 协商结果）")
@@ -1020,13 +1128,31 @@ extension VehicleBleClient: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         onQueue { self.authenticated = false }
-        listener.onDisconnected(error == nil ? "车辆蓝牙已断开" : "车辆蓝牙已断开：\(error!.localizedDescription)")
+        // A `fail(_:)` that already cancelled the link keeps its own message;
+        // otherwise surface the CBError so the cause is not lost.
+        let fallback = error == nil
+            ? "车辆蓝牙已断开"
+            : "车辆蓝牙已断开：\(error!.localizedDescription)"
+        let alreadyReported = onQueue { () -> Bool in
+            let reported = self.pendingDisconnectReason != nil
+            if !reported { self.pendingDisconnectReason = fallback }
+            return reported
+        }
+        guard !alreadyReported else { return }
+        listener.onDisconnected(fallback)
     }
 }
 
 // MARK: - CBPeripheralDelegate
 
 extension VehicleBleClient: CBPeripheralDelegate {
+    /// CoreBluetooth only restores `canSendWriteWithoutResponse` after this
+    /// callback fires, so without it the without-response path would stall and
+    /// eventually write into a full buffer, which is silently dropped.
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        writeReady.signal()
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error {
             fail("服务发现失败：\(error.localizedDescription)")
@@ -1052,8 +1178,6 @@ extension VehicleBleClient: CBPeripheralDelegate {
         }
         listener.onLog("匹配 Ninebot service=\(service.uuid.uuidString)")
         peripheral.discoverCharacteristics(nil, for: service)
-        _ = txUuid
-        _ = rxUuid
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -1077,15 +1201,31 @@ extension VehicleBleClient: CBPeripheralDelegate {
             fail("Ninebot GATT 服务存在，但没有预期的写入/通知特征")
             return
         }
-        onQueue {
-            self.tx = txCharacteristic
-            self.rx = rxCharacteristic
-        }
         listener.onLog(String(
             format: "tx_properties=0x%02x rx_properties=0x%02x",
             txCharacteristic.properties.rawValue,
             rxCharacteristic.properties.rawValue
         ))
+        // Writing with a type the characteristic does not support throws an
+        // Objective-C exception that Swift cannot catch, so verify up front
+        // rather than crashing the app on an unexpected GATT layout.
+        let canWrite = txCharacteristic.properties.contains(.write)
+            || txCharacteristic.properties.contains(.writeWithoutResponse)
+        let canNotify = rxCharacteristic.properties.contains(.notify)
+            || rxCharacteristic.properties.contains(.indicate)
+        guard canWrite, canNotify else {
+            logGattInventory(peripheral.services ?? [])
+            fail(String(
+                format: "GATT 特征属性不符：tx=0x%02x rx=0x%02x",
+                txCharacteristic.properties.rawValue,
+                rxCharacteristic.properties.rawValue
+            ))
+            return
+        }
+        onQueue {
+            self.tx = txCharacteristic
+            self.rx = rxCharacteristic
+        }
         peripheral.setNotifyValue(true, for: rxCharacteristic)
     }
 
@@ -1094,6 +1234,7 @@ extension VehicleBleClient: CBPeripheralDelegate {
         didUpdateNotificationStateFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        guard characteristic === onQueue({ self.rx }) else { return }
         if let error {
             fail("启用车辆通知失败：\(error.localizedDescription)")
             return
