@@ -1,12 +1,16 @@
 # XcodeGen output — regenerate with `xcodegen generate`
 NinebotDebug.xcodeproj/
 
-# Build artefacts
+# Local reference, build, and delivery artefacts
+.work/
+.upstream/
+交付/
 build/
 DerivedData/
 *.ipa
 *.dSYM/
 
-# Xcode user state
+# Xcode / macOS user state
+.DS_Store
 xcuserdata/
 *.xcuserstate

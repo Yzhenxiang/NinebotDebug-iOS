@@ -1,102 +1,77 @@
-# NinebotDebug iOS
+# 九号调试 iOS 版｜开发与交付说明
 
-九号（Ninebot）车辆仪表调试工具的 iOS 移植版，对应 Android 工程 NinebotDebug。
+更新：2026-12-14。对应 [NinebotDebug v2.8.7](https://github.com/EVWD1337/NinebotDebug/tree/8a689e245e564505b2bcd9862d35752e14f1916e)，提交 `8a689e245e564505b2bcd9862d35752e14f1916e`。原作者 ReaWork，原源码采用 MIT 许可，保留 LICENSE、THIRD_PARTY_NOTICES.md，商标与固件权利归各自权利人。非官方移植。
 
-核心能力两块：
+## 当前交付与验证边界
 
-- **Encryption2 认证** —— 复刻 Android 端的九号 BLE 认证流程，与本机车辆/仪表建链。
-- **DIS / TFT 固件写入** —— 读取固件包、按协议分片写入仪表，覆盖 DIS 与 TFT 两种仪表方案。
+- 入口 `NinebotDebug.xcodeproj`，方案 `NinebotDebug`，SwiftUI、CoreBluetooth、Network、NetworkExtension、CommonCrypto、CryptoKit、钥匙串。最低 iOS 17，支持 iPhone 和 iPad。版本 2.8.7（79）。无第三方运行库。
+- 独立应用标识 `com.yaozhenxiang.ninebotdebug.ios`。输出 `交付/九号调试-2.8.7-iOS-未签名.ipa`。本机已有的两份描述文件均属于同一其他应用，不能用于本应用。保留独立标识，不复用旧应用签名配置。未签名包须先签名才能装到普通 iPhone。
+- 已核对 Android 源码、内置资源和模拟器编译。实车扫描、实体确认、钥匙串重连、车机热点、灯效和真实刷写尚未验收。不能凭编译成功认定已达到全功能实车等效。此轮未给车辆发指令、未在真机安装或覆盖其他应用。
+- `.upstream/` 为上游只读参考副本，`.work/` 为临时构建目录及日志，均不参与应用编译。即使移走两者，也可直接从工程构建。当前目录原本为空，没有推送或发布。
 
-> 本工程只做客户端，不含任何账号、云端或遥测逻辑；固件包随 app 打包，离线可用。
+## 功能与源码位置
 
-## 生成工程
+| 入口 | 代码 | 已实现内容 |
+| --- | --- | --- |
+| 启动、车辆 | `App/Ninebot.swift` | 每次冷启动显示说明，退出调试后停在关闭页；过滤扫描、全部设备、信号、型号、厂商、服务、配对、断开和车型方案 |
+| 蓝牙 | `App/Radio.swift`、`App/Wire.swift` | 九号与 Nordic 串口、加密通知粘包和分片、身份读取、临时配对、按键确认、认证、钥匙串与已保存密钥登录；iOS 使用外设标识而非安卓蓝牙地址 |
+| 固件目录 | `App/Catalog.swift`、`App/catalog.json`、`App/Firmware/` | 13 个方案，19 个不同车型前缀，31 个实际引用文件，共 23,147,104 字节，已对照 Java 常量逐个验证 SHA-256。排除旧版未引用灯效包 |
+| 固件页 | `App/Library.swift` | 原厂恢复、扩展固件、自定义文件、摘要识别、禁用三个问题包、核对与最终确认、运行记录分享。恢复是重写匹配的原厂包，不是自动备份 |
+| 升级 | `App/IAP.swift`、`App/Hotspot.swift` | DIS 蓝牙标准包和高速扇区对齐；TFT 蓝牙兼容与 Wi-Fi 热点传输、窗口确认、断点、有限重传、校验、重启请求、进度及动态估时。失败直接报错，不自动改走其他通道 |
+| 灯光与诊断 | `App/Diagnostic.swift`、`App/Lights.swift` | 两区五种灯效、双色、1–10 Hz、恢复默认、功率原始值与峰值规则、暂停继续、重新学习、仪表 25 显示设置、MZ3 可控显示回读 |
+| 兼容工具 | `App/Legacy.swift` | 旧版呼吸灯、两组手把灯色、四路输入及油门灯光触发校准，需匹配旧固件 |
+| 设置 | `App/Settings.swift` | 原项目贡献人员、版本说明、公告和照片、五秒倒计时、七天缓存、上游更新查询。上游发布的是 Android 包，iOS 没有独立更新源，不安装 APK |
 
-工程文件由 [XcodeGen](https://github.com/yonaskolb/XcodeGen) 从 `project.yml` 生成，`.xcodeproj` 不入库。
+## 方案核对
 
-```bash
-brew install xcodegen      # 已装可跳过，本工程用 2.49.0
-xcodegen generate
+| 方案 | 自动识别代号 | DIS 与 TFT 范围 |
+| --- | --- | --- |
+| MZMIX2024 | 0WDA | v601 原厂/显示/灯效 v12，TFT v341 原厂、功率面板 v17 |
+| MZMAX2025 | 手选 | 共用 MIX 25 原厂、拾贰候选包、TFT v607 |
+| MZ3 30 | 4LDA、4LDB | v2.37.8412 原厂、显示、可控显示，TFT v607 原厂/彩蛋 |
+| FZ330 | 36DC | 61358 原厂/显示，TFT v2.5.15 |
+| Fz3 110 | 36DB | v14.1.11 原厂/显示，TFT v607 |
+| Mmax2 110P | 1RDA、1RDF | v6.4.1 原厂/显示 |
+| MMax110MK2 | 2VDA | 仅原厂恢复 |
+| MZ MIX 25 | 2PDE、2PDD | v3.1.5 原厂/显示 |
+| F2z 110 | 手选 | v865 原厂/兼容恢复/显示、TFT v342 临时固件 |
+| F2z 110 Max | 0KDK | 2401 原厂/显示，无 TFT |
+| Cz90 | 0MDA | v1323 原厂/显示 |
+| NZMIX | 手选 | v3.18 原厂与 v3.14 显示 |
+| F90M / 老款 FZMix | 手选 | 仅 v2.5.11 第三方显示包，无原厂 |
+
+`2PDA` 对应两个车型，需手选。车名不证明板卡适配。已知文件的摘要只用于识别内容，自定义文件没有普适的板卡适配判据。未提供原厂包的车型没有相应回滚能力。
+
+## 构建、签名与使用
+
+1. 本机 Xcode 27.2。工程文件由 `project.yml` 通过 XcodeGen 生成（仓库内不跟踪 `.xcodeproj`），首次拉取后在根目录执行 `xcodegen generate` 生成 `NinebotDebug.xcodeproj`。打开工程，选择 `NinebotDebug` 目标的「签名与功能」，选择自己的开发团队并使用独立应用标识。Wi-Fi 高速刷写需要具备「热点配置」能力的付费开发者描述文件，保留 `App/Ninebot.entitlements` 内的 `com.apple.developer.networking.HotspotConfiguration`；如仅使用免费 Apple ID（7 天签名）通过蓝牙调试与刷写，可临时移除 `CODE_SIGN_ENTITLEMENTS`（`App/Info.plist` 中的 `bluetooth-central` 后台模式在免费账号下可用）。
+2. 真机调试可选择已信任的 iPhone 直接运行。导出分发包可在 Xcode 归档后选择与设备及证书相符的分发方式。重签现成 IPA 时必须匹配应用标识、证书、设备和热点权限；缺少热点能力时 Wi-Fi 不能作为已验证功能。
+3. 启动后同意说明，扫描车辆，按车型和序列号确认设备。如未找到可查看「全部设备」，或在固件页「运行记录」查看 `[SCAN] raw=… unique=… named=…` 诊断日志。点击「配对认证」，60 秒内用车辆实体按键确认；下次车辆和手机均有密钥时可直接认证。不要分享密钥或热点口令。
+4. 首次接车只验证身份和只读诊断。灯光需匹配固件，功率原始值未标定为瓦。写入前核对方案、目标板、文件摘要及来源。保持停车、供电、前台运行。Wi-Fi 需要允许连接车机热点和本地网络。设备校验通过及发送重启并不证明设备已正常启动，重连后仍需核对显示和版本。
+
+在工程根目录执行 `./scripts/make-unsigned-ipa.sh` 即可一键生成未签名包（也可手动执行以下命令）：
+
+```sh
+rtk proxy xcodebuild -project NinebotDebug.xcodeproj -scheme NinebotDebug -configuration Release -destination 'generic/platform=iOS' -derivedDataPath .work/Release CODE_SIGNING_ALLOWED=NO build
+rtk proxy mkdir -p .work/包/Payload 交付
+rtk proxy ditto .work/Release/Build/Products/Release-iphoneos/NinebotDebug.app .work/包/Payload/NinebotDebug.app
+rtk proxy ditto -c -k --norsrc --keepParent .work/包/Payload 交付/九号调试-2.8.7-iOS-未签名.ipa
 ```
 
-执行后在仓库根目录得到 `NinebotDebug.xcodeproj`。
+## 继续开发与验收
 
-## 直接出一个未签名 ipa 自己签
+- 模拟器不等于可连接的车辆，不能用模拟器截图替代真机验证。上游 `VehicleHandshakeActivity.java`、`VehicleBleClient.java`、`TftWifiOtaClient.java` 是主要对照文件。Android 未在主界面暴露的旧协议已放在兼容工具中。
+- 在具备恢复条件的测试板逐项核对 DIS、TFT 蓝牙和热点写入、窗口重传、断点、重启和原厂恢复；分别记录设备前缀、板卡版本、固件摘要、传输方式、结果及失败阶段。未经实测的型号保留待验状态。
 
-不想动 Xcode 的话，一条命令产出 `NinebotDebug-unsigned.ipa`：
+## 构建与验证记录（2026-12-14）
 
-```bash
-./scripts/make-unsigned-ipa.sh          # Release，默认
-./scripts/make-unsigned-ipa.sh Debug    # 需要日志调试时
-```
-
-脚本做的事：跑 `xcodegen`、用 `CODE_SIGNING_ALLOWED=NO` 编 arm64 真机包、去掉包里残留的 `_CodeSignature`、压成 `Payload/` 结构的 ipa。产物没有任何签名，交给 Sideloadly / AltStore / iOS App Signer 用你自己的 Apple ID 签完再装。
-
-## 自签名安装到 iPhone
-
-1. 打开 `NinebotDebug.xcodeproj`。
-2. 选中 `NinebotDebug` target → **Signing & Capabilities**：
-   - 勾选 **Automatically manage signing**；
-   - **Team** 选自己的开发者账号（没有就先用 Apple ID 登录 Xcode 添加）；
-   - 把 **Bundle Identifier** 改成唯一的，例如 `com.yourname.ninebotdebug`——默认的 `com.evwd.ninebotdebug` 已被占用，直接跑会报签名冲突。
-3. 用数据线连上 iPhone（需在手机上点“信任此电脑”），在 Xcode 顶部的运行目标里选中这台真机。
-4. Run（⌘R）。
-
-按上面步骤即可装进手机，无需付费开发者账号。
-
-走未签名 ipa 那条路时，Sideloadly / AltStore 会让你填 Apple ID 和新的 Bundle Identifier，效果一样。
-
-### 免费账号的限制
-
-- 签名 **7 天** 后失效，过期后需要重新 Run 一次；
-- 首次运行若提示“不受信任的开发者”，到 **设置 > 通用 > VPN与设备管理** 里信任对应证书；
-- 免费账号无法使用 Push、App Groups 等 capability；本 app 只声明了 `bluetooth-central` 后台模式（写入过程中切到后台不中断），不需要其他 capability。
-- 首次启动时系统会弹蓝牙授权，拒绝后只能在 **设置 > 九号调试** 里重新打开。
-
-## 扫不到 / 连不上车辆时
-
-打开界面底部的「运行记录」，以 `[SCAN]` 开头的行会给出判定依据：
-
-| 记录 | 含义 |
-| --- | --- |
-| `scan start state=poweredOn` | 蓝牙已就绪，扫描已经开始 |
-| `scan done raw=0` | 射频没收到任何广播：距离、车辆是否通电、蓝牙是否开着 |
-| `scan done raw=N named=0` | 收到了广播但没有车型名称。Encryption2 的初始密钥由广播名派生，这类设备无法连接 |
-| `names=…` | 实际收到的名字。车型表按 SN 前四位匹配，查不到就会被拒 |
-| `strict filter empty, relaxed matched N` | Android 原版规则要求 15 字符名，真实车辆是 14 字符；已自动放宽 |
-| `central state=…` | CoreBluetooth 状态，`unauthorized` 表示权限被拒 |
-
-`raw=0` 时问题在射频侧；`raw>0` 时把 `names=` 与 `rejected=` 两行发出来就能判断是不是车型表缺条目。
-
-## 必须使用真机测试
-
-**模拟器没有蓝牙**，BLE 扫描/连接/写入全部不可用。所有与车辆相关的功能只能在 iPhone 真机上验证；模拟器仅用于看界面和跑通编译。
-
-## 免责声明
-
-```
-本工具用于个人设备调试与固件维护。固件写入可能导致仪表失效、车辆不可用或失去保修。
-写入前请确认车辆型号、仪表方案和固件版本完全匹配。标注为“第三方用户上传固件”的文件由使用者自行确认来源、完整性和适用性。因选错型号或写入不匹配固件造成的后果，由使用者自行承担。
-```
-
-## 结构说明
-
-```
-NinebotDebug/
-├── AppDelegate.swift        app 入口，仅负责把场景交给 SceneDelegate
-├── SceneDelegate.swift      创建窗口与导航栈，启动页结束后切到握手页
-├── Info.plist               蓝牙权限文案、竖屏、暗色、启动屏
-├── Assets.xcassets          AppIcon 与启动页 logo
-├── BLE/                     蓝牙层
-├── Crypto/                  九号 Encryption2 认证与加解密
-├── Firmware/                固件目录与随包资源
-└── UI/                      全部界面
-```
-
-- **Crypto/** —— `NinebotEncryption2`：九号 Encryption2 认证协议的密钥派生与报文加解密，是能与车辆通信的前提。
-- **BLE/** —— `VehicleBleClient` 负责扫描、连接、特征值收发与分片写入；`PairingKeyStore` 保存配对密钥；`VehicleModelCatalog` 维护车型与仪表方案的对应关系。
-- **Firmware/** —— `FirmwareLibrary` 描述可写入的固件条目并从 bundle 根目录加载对应的 `.bin`；13 个 `.bin` 以资源形式打进 app，运行时通过 `Bundle.main.url(forResource:withExtension:)` 读取。
-- **UI/** —— `SplashViewController` 启动动画、`Theme` 配色与字体常量，以及握手/写入等业务界面；界面全部用代码构建，不使用 storyboard 或 xib。
-
-## 许可
-
-见 [LICENSE](LICENSE)。
+- **代码修复**：
+  - `App/Ninebot.swift`：`Theme.background` 由 `static let` 改为计算属性 `static var background: some View`，解决 Release 编译报不透明返回类型错误。
+  - `App/Hotspot.swift`：读取 `0xEF` 失败或全零时回退默认网关 `192.168.1.1`，连接热点后增加 350 ms 稳定等待与 3 次 TCP 连接重试，并对齐上游响应帧校验。
+  - `App/IAP.swift`：Wi-Fi TFT 握手返回的应答窗口为 0 或超过 255 时回退默认 128 窗口。
+  - `App/Library.swift`：最终确认写入改为在「核对固件」弹窗 `onDismiss` 后触发全屏进度页，避免 sheet 与 `fullScreenCover` 并发展示冲突。
+  - `App/Radio.swift`、`App/Info.plist`、`scripts/make-unsigned-ipa.sh`：吸收旧仓库真机蓝牙经验，补充 `UIBackgroundModes: bluetooth-central`、过滤无效 RSSI（`127`/`0`）、放宽 12–16 位已知前缀过滤、输出 `[SCAN]` 扫描诊断日志，并提供一键未签名 IPA 打包脚本。
+- **单元测试（`NinebotTests`，iPhone 17 Pro / iOS 26.5 模拟器）**：25/25 通过（`Tests/ProtocolTests.swift`、`Tests/IAPAndHotspotTests.swift`），覆盖上游 Java `Encryption2` 固定向量与篡改拒绝、分片粘包重组、灯效/功率采样/峰值规则网格、31 个内置固件（23,147,104 字节）SHA-256 与目标板校验、禁用摘要列表、DIS 128B/224B 扇区对齐、TFT Wi-Fi 窗口/续传/重传/回退、校验失败不发送重启指令、设备主动拒绝、车机热点帧与 IP 解析、旧版油门校准及双确认期间断线保护。
+- **模拟器 UI 测试（`NinebotUITests`，iPhone 17 Pro / iOS 26.5 模拟器）**：1/1 通过（`UITests/FlowUITests.swift`），验证冷启动免责声明（退出调试→重新阅读→同意）、线上 `version.json` 公告 5 秒倒计时关闭、三页导航、模拟器蓝牙不可用提示、未认证固件核对弹窗按钮锁定、切换车型方案（MZMIX2024 → MZ3 30）、贡献人员与关于页，以及切回主屏幕后台恢复状态。
+- **未签名 Release 产物**：`交付/九号调试-2.8.7-iOS-未签名.ipa`（约 25 MB，arm64，`CFBundleIdentifier=com.yaozhenxiang.ninebotdebug.ios`，版本 `2.8.7 (79)`，内置 31 个 `.bin`、`catalog.json`、`LICENSE`、`Assets.car` 及蓝牙/本地网络权限与 `bluetooth-central` 后台模式）。SHA-256：`f213eb18b9b075dad160d5baee44b2e0d008eb49981d78a7b2e06724aeeb6c3c`。
+- **仍待真机与实车验收**：真机签名安装、实车蓝牙扫描与实体按键配对、钥匙串直连、车机 Wi-Fi 热点接入、实车灯效/诊断与真实板卡 DIS/TFT 刷写和原厂恢复。
