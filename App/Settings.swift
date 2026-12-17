@@ -85,7 +85,7 @@ struct Preferences: View {
             Section {
                 HStack {
                     Theme.badge(60)
-                    VStack(alignment:.leading) { Text("九号调试").font(.title2.bold()); Text("iOS · 2.8.7 (79)").foregroundStyle(.secondary) }
+                    VStack(alignment:.leading) { Text("九号调试").font(.title2.bold()); Text("iOS · 2.8.11 (83)").foregroundStyle(.secondary) }
                 }
                 NavigationLink("贡献人员") {
                     List(Catalog.shared.people,id:\.name) { p in VStack(alignment:.leading,spacing:6) { Text(p.name).bold(); Text(p.role).font(.footnote).foregroundStyle(.secondary) } }.navigationTitle("贡献人员")

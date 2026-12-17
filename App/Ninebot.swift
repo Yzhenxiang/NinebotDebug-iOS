@@ -110,6 +110,13 @@ struct Garage: View {
                                 Text([d.name,d.name.hasPrefix("NBNavi") ? "仪表导航通道" : "",String(d.id.uuidString.suffix(5)),d.details].filter{ !$0.isEmpty }.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
                             }
                         }.disabled(d.name.isEmpty)
+                        if d.id == r.dualDevice {
+                            Menu("指定连接通道") {
+                                ForEach(VehicleChannel.allCases, id: \.self) { channel in
+                                    Button(channel.rawValue) { r.connect(d, channel: channel) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -134,6 +141,11 @@ struct Garage: View {
                 } header: { Text("MZ3 30") } footer: { Text("仅可控速度显示固件支持此开关。") }.disabled(!r.usable || !r.isMZ3)
             }
         }.scrollContentBackground(.hidden).background(Theme.background).navigationTitle("车辆").onChange(of:r.serial) { cap = nil }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink("连接诊断") { ConnectionHistory(journal: r.journal) }
+            }
+        }
         .alert("确认临时配对",isPresented:$pairing) {
             Button("取消",role:.cancel) {}
             Button("开始配对") { r.run { try await r.authenticate(pair:true) } }

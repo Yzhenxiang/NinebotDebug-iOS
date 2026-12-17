@@ -1,9 +1,53 @@
 import XCTest
 import CryptoKit
+import Network
 @testable import NinebotDebug
 
 /// 类描述：验证固件升级状态机、热点帧编解码、旧版校准和会话保护。
 @MainActor final class IAPAndHotspotTests: XCTestCase {
+    /**
+     * 方法描述：验证手动核对不能覆盖系统明确返回的热点名称。
+     * @return 无
+     */
+    func testManualNetworkIdentity() throws {
+        // 测试方法：核对手动连接的热点与已认证车辆。
+        // 测试场景：系统无名称、名称匹配、另一网络，以及外观一致但字节不同的名称。
+        let session = UUID()
+        let target = HotspotDetails(session:session,profile:.mz3,ssid:"测试é",password:"",address:"192.168.1.1")
+        // 断言条件：缺少名称时只标记为人工核对；名称已知时必须字节一致。
+        XCTAssertFalse(try target.validate(current:nil,session:session,profile:.mz3,latest:target.id))
+        XCTAssertTrue(try target.validate(current:target.ssid,session:session,profile:.mz3,latest:target.id))
+        for other in ["另一台仪表","测试e\u{301}","测试é "] {
+            XCTAssertThrowsError(try target.validate(current:other,session:session,profile:.mz3,latest:target.id))
+        }
+    }
+
+    /**
+     * 方法描述：验证手动加入所用的资料不会沿用到其他车或连接。
+     * @return 无
+     */
+    func testManualNetworkSessionIsolation() {
+        // 测试方法：检查热点资料的会话、车型和读取批次。
+        // 测试场景：更换车型、断线、同车重新读取热点，以及未认证时尝试发起测试。
+        let radio = Radio()
+        radio.profile = .mz3
+        let target = HotspotDetails(session:radio.epoch,profile:.mz3,ssid:"模拟热点",password:"模拟口令",address:"192.168.1.1")
+        radio.manualNetwork = target
+        radio.testHotspot(join:.confirmed(target))
+        // 断言条件：未认证时不启动测试，不接受过期确认，断线清除凭据，日志无口令。
+        XCTAssertFalse(radio.busy)
+        XCTAssertThrowsError(try target.validate(current:nil,session:radio.epoch,profile:.mz3,latest:UUID()))
+        radio.profile = .mix
+        XCTAssertNil(radio.manualNetwork)
+        XCTAssertThrowsError(try target.validate(current:nil,session:radio.epoch,profile:.mix,latest:target.id))
+        radio.profile = .mz3
+        radio.manualNetwork = target
+        radio.close()
+        XCTAssertNil(radio.manualNetwork)
+        XCTAssertThrowsError(try target.validate(current:target.ssid,session:radio.epoch,profile:.mz3,latest:target.id))
+        XCTAssertFalse(radio.logs.joined().contains(target.password))
+    }
+
     private func makeFirmware(_ bytes: Bytes, board: Board) throws -> Firmware {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("test-\(UUID().uuidString).bin")
         try Data(bytes).write(to:url)
@@ -164,7 +208,14 @@ import CryptoKit
         XCTAssertEqual(waits,[false,true])
     }
 
+    /**
+     * 方法描述：测试热点编解码及地址解析。
+     * @return 无
+     */
     func testHotspotFrameCodecAndIPParsing() throws {
+        // 测试方法：热点帧编解码及地址解析。
+        // 场景：正常帧、截断帧、篡改帧和不同字节序的地址。
+        // 断言：合法帧可还原，校验失败或错误地址必须中断。
         let plain = Wire.frame(Wire.tft,Wire.verify,0,[1,2,3,4])
         let wire = Hotspot.encode(plain)
         XCTAssertEqual(wire.count,plain.count + 2)
@@ -174,11 +225,58 @@ import CryptoKit
         XCTAssertThrowsError(try Hotspot.decode(tampered))
         XCTAssertThrowsError(try Hotspot.decode([0x5a,0xa5,0]))
 
-        XCTAssertEqual(Hotspot.parseIP([192,168,1,1]),"192.168.1.1")
-        XCTAssertEqual(Hotspot.parseIP([1,1,168,192]),"192.168.1.1")
-        XCTAssertEqual(Hotspot.parseIP([5,1,168,192]),"192.168.1.5")
-        XCTAssertEqual(Hotspot.parseIP([0,0,0,0]),"192.168.1.1")
-        XCTAssertEqual(Hotspot.parseIP([]),"192.168.1.1")
+        XCTAssertEqual(try Hotspot.parseIP([192,168,1,1]),"192.168.1.1")
+        XCTAssertEqual(try Hotspot.parseIP([1,1,168,192]),"192.168.1.1")
+        XCTAssertEqual(try Hotspot.parseIP([5,1,168,192]),"192.168.1.5")
+        XCTAssertEqual(try Hotspot.parseIP([10,0,0,1]),"10.0.0.1")
+        XCTAssertEqual(try Hotspot.parseIP([1,2,31,172]),"172.31.2.1")
+        XCTAssertThrowsError(try Hotspot.parseIP([0,0,0,0]))
+        XCTAssertThrowsError(try Hotspot.parseIP([]))
+        XCTAssertThrowsError(try Hotspot.parseIP([8,8,8,8]))
+    }
+
+    /**
+     * 方法描述：验证热点直连及权限诊断。
+     * @return 无
+     */
+    func testHotspotNetworkAndPermissions() {
+        // 测试方法：匹配直连网段和解析网络权限。
+        // 场景：非标准子网掩码、错误网段、手机自身、广播地址以及系统权限被拒。
+        let local = inet_addr("192.168.1.138"), mask = inet_addr("255.255.255.128")
+        // 断言：只允许同网段的单播目标，只有系统明确拒绝才能提示修改权限。
+        XCTAssertTrue(Hotspot.matchesNetwork(local:local,mask:mask,target:inet_addr("192.168.1.129")))
+        for ip in ["192.168.1.1","192.168.1.138","192.168.1.128","192.168.1.255"] {
+            XCTAssertFalse(Hotspot.matchesNetwork(local:local,mask:mask,target:inet_addr(ip)))
+        }
+        XCTAssertNil(Hotspot.getDenial(.notAvailable))
+        XCTAssertTrue(Hotspot.getDenial(.localNetworkDenied)?.contains("本地网络") == true)
+        XCTAssertTrue(Hotspot.getDenial(.wifiDenied)?.contains("无线局域网") == true)
+    }
+
+    /**
+     * 方法描述：使用内置彩蛋包验证蓝牙写入被仪表拒绝后的中断行为。
+     * @return 无
+     */
+    func testMZ330EggBeginStatus11StopsBeforeData() async throws {
+        // 测试方法：启动仪表写入并校验准备应答。
+        // 场景：蓝牙请求写入真实的 607 彩蛋包，模拟仪表在第一条应答返回状态 11。
+        let url = try XCTUnwrap(Bundle.main.url(forResource:"MZ3_30_TFT_v607_egg.bin",withExtension:nil,subdirectory:"Firmware"))
+        let file = try Firmware(url,board:.tft,bundled:true)
+        var commands = [UInt8](), total = 0
+        let iap = IAP(file:file,route:.ble,maximum:180,exchange:{ frame,_,_,_ in
+            commands.append(frame[5])
+            return self.ackFrame(Wire.tft,status:11)
+        },report:{ _,_,count in total = count })
+        // 断言：记录准确的准备阶段、状态和总包数，不能发送数据或重启。
+        do {
+            try await iap.start()
+            XCTFail("仪表拒绝时应终止")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("准备写入失败，设备状态 11"))
+            XCTAssertTrue(error.localizedDescription.contains("测试车机 Wi-Fi"))
+        }
+        XCTAssertEqual(total,30401)
+        XCTAssertEqual(commands,[Wire.begin])
     }
 
     func testLegacyCalibrationCodec() throws {

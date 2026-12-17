@@ -19,7 +19,8 @@ struct Library: View {
     @State private var target = Board.dis
     @State private var custom: [Board:Firmware] = [:]
     @State private var proposal: Proposal?
-    @State private var pendingFlash: (Firmware, Route, UUID, Profile)?
+    @State private var pendingFlash: (Firmware, Route, UUID, Profile, HotspotJoin)?
+    @State private var manual = false
     @State private var loading = false
     @State private var problem: String?
     var body: some View {
@@ -28,6 +29,15 @@ struct Library: View {
             Section {
                 Label(r.ready ? "车辆已认证" : "请先在车辆页完成认证",systemImage:r.ready ? "checkmark.shield" : "lock").font(.subheadline)
                 Text(r.status).font(.footnote).foregroundStyle(.secondary)
+                if r.profile.choices.contains(where:{ $0.board == .tft }) {
+                    Button { r.testHotspot() } label: {
+                        Label("测试车机 Wi-Fi",systemImage:"wifi")
+                    }.disabled(!r.usable || loading)
+                }
+                Button { manual = true } label: {
+                    Label("手动连接车机热点",systemImage:"wifi.router")
+                }.disabled(!r.usable || loading)
+                Text("仅适用于支持热点的 TFT 仪表。测试不写入固件，可在「车辆 → 连接诊断」导出结果。").font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 DisclosureGroup("原厂恢复",isExpanded:$stock) {
@@ -69,10 +79,11 @@ struct Library: View {
         .fileImporter(isPresented:$importing,allowedContentTypes:[.data]) { result in
             do { load(try result.get(),target,bundled:false) } catch { problem = error.localizedDescription }
         }
+        .sheet(isPresented:$manual) { ManualNetworkView() }
         .sheet(item:$proposal,onDismiss: {
             if let job = pendingFlash {
                 pendingFlash = nil
-                r.flash(job.0,job.1,job.2,job.3)
+                r.flash(job.0,job.1,job.2,job.3,join:job.4)
             }
         }) { p in Review(proposal:p) { pendingFlash = $0 } }
         .alert("无法使用此固件",isPresented:Binding(get:{ problem != nil },set:{ if !$0 { problem = nil } })) { Button("知道了") {} } message: { Text(problem ?? "") }
@@ -123,11 +134,18 @@ struct Review: View {
     @EnvironmentObject private var r: Radio
     @Environment(\.dismiss) private var dismiss
     let proposal: Proposal
-    let onConfirm: ((Firmware, Route, UUID, Profile)) -> Void
+    let onConfirm: ((Firmware, Route, UUID, Profile, HotspotJoin)) -> Void
     @State private var route = Route.ble
     @State private var confirm = false
+    @State private var manual = false
+    @State private var checked: UUID?
     private var file: Firmware { proposal.file }
     private var valid: Bool { r.usable && r.epoch == proposal.session && r.profile == proposal.profile }
+    private var join: HotspotJoin? {
+        guard route == .wifi, manual else { return .automatic }
+        guard let details = r.manualNetwork, checked == details.id else { return nil }
+        return .confirmed(details)
+    }
     var body: some View {
         NavigationStack {
             List {
@@ -148,21 +166,38 @@ struct Review: View {
                 }
                 if file.board == .tft {
                     Picker("传输方式",selection:$route) { ForEach(Route.allCases,id:\.self) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented)
+                    if route == .wifi {
+                        Picker("加入热点",selection:$manual) {
+                            Text("自动加入").tag(false)
+                            Text("手动连接").tag(true)
+                        }.pickerStyle(.segmented)
+                        if manual {
+                            ManualNetworkFields(checked:$checked)
+                        }
+                    }
                 }
                 Section {
                     Text(valid ? "请确认车型和板卡匹配，保持车辆供电，勿锁车或切换应用。" : "请先在车辆页配对认证，再重新选择固件。")
-                    Button("已核对，继续") { confirm = true }.disabled(!valid)
+                    Button("已核对，继续") { confirm = true }.disabled(!valid || join == nil)
                 }
             }.navigationTitle("核对固件").navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if file.board == .tft, r.manualNetwork != nil { route = .wifi; manual = true }
+            }
+            .onChange(of:route) { checked = nil }
+            .onChange(of:manual) { checked = nil }
             .toolbar { Button("关闭") { dismiss() } }
             .alert("最后确认写入",isPresented:$confirm) {
                 Button("取消",role:.cancel) {}
                 Button("确认写入",role:.destructive) {
-                    guard valid else { return }
-                    onConfirm((file,route,proposal.session,proposal.profile))
+                    guard valid, let join else { return }
+                    onConfirm((file,route,proposal.session,proposal.profile,join))
                     dismiss()
                 }
-            } message: { Text("\(proposal.profile.rawValue) · \(file.board.rawValue) · \(route.rawValue)\n\(file.name)\n误刷可能导致仪表无法启动。") }
+            } message: {
+                let mode = route == .wifi ? (manual ? "Wi-Fi 手动连接" : "Wi-Fi 自动加入") : route.rawValue
+                Text("\(proposal.profile.rawValue) · \(file.board.rawValue) · \(mode)\n\(file.name)\n误刷可能导致仪表无法启动。")
+            }
         }
     }
 }
@@ -173,11 +208,15 @@ struct ProgressScreen: View {
     var body: some View {
         if let t = r.transfer {
             VStack(alignment:.leading,spacing:22) {
-                Text(t.running ? "正在写入" : t.success ? "传输完成" : "写入中断").font(.largeTitle.bold())
+                Text(t.total == 0 ? (t.running ? "正在准备" : "准备中断") : (t.running ? "正在写入" : t.success ? "传输完成" : "写入中断")).font(.largeTitle.bold())
                 Text(t.file).font(.footnote.monospaced())
-                Text(t.success ? "100%" : "\(min(99,t.done*100/max(1,t.total)))%").font(.system(size:56,weight:.semibold,design:.rounded)).foregroundStyle(Theme.accent)
-                ProgressView(value: t.success ? 1 : min(0.99,Double(t.done)/Double(max(1,t.total))))
-                Text("\(t.done) / \(t.total) 包").monospacedDigit()
+                if t.total > 0 {
+                    Text(t.success ? "100%" : "\(min(99,t.done*100/t.total))%").font(.system(size:56,weight:.semibold,design:.rounded)).foregroundStyle(Theme.accent)
+                    ProgressView(value: t.success ? 1 : min(0.99,Double(t.done)/Double(t.total)))
+                    Text("\(t.done) / \(t.total) 包").monospacedDigit()
+                } else if t.running {
+                    ProgressView("尚未发送写入请求")
+                }
                 if t.running, let seconds = t.remaining { Text("预计剩余 \(seconds/60) 分 \(seconds%60) 秒") }
                 Text(t.stage)
                 if !t.running { Button("返回固件页") { r.transfer = nil }.buttonStyle(.borderedProminent).foregroundStyle(.white) }
